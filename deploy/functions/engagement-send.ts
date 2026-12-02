@@ -346,7 +346,7 @@ Deno.serve(async (req) => {
         }
       }
       await sendEmail({
-        to: e.client_email, cc: Deno.env.get("MAIL_FROM") ?? undefined,
+        to: e.client_email,   // 2 Dec 2026: info@ is no longer copied (no automatic emails to the office)
         subject: `Signed ${label} - ${e.company_name || e.client_name}`,
         html: shell(`<p>Dear ${e.client_name},</p><p>Thank you. Attached is the ${label} signed by both parties, for your records.</p>${a.kind === "nda" ? "<p>You can now upload the financial statements on your Solonos page.</p>" : invLine}<p>Kind regards,<br>Kyriacos<br>Consortia Advisory</p>`),
         attachments: atts,

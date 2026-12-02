@@ -238,7 +238,7 @@ button.step:hover { color: var(--brand); }
 const SUPABASE_URL = "https://uirbiqfkgnfnfugfclmu.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_hrhOfXXHVMivsY0rritFKQ_WhQE2TIl";
 const TURNSTILE_SITE_KEY = "0x4AAAAAAEybfN1dVcW9utbF";   // Cloudflare Turnstile (empty = no captcha)
-const APP_VERSION = "3.37";   // major = big build, minor = small change; shown bottom-left
+const APP_VERSION = "3.38";   // major = big build, minor = small change; shown bottom-left
 // =====================================================================
 
 import React, { Fragment, createContext, useCallback, useContext, useEffect, useRef, useState } from "https://esm.sh/react@18.3.1";
@@ -614,11 +614,8 @@ function Leads() {
     const { data, error } = await supabase.functions.invoke("ghl-sync", { body: { action: "move", opportunity_id: ghlId, stage_id: stageId } });
     if (error) throw new Error((await error.context?.json?.().catch(() => null))?.error ?? error.message);
     if (data?.ok === false) throw new Error(data.error);
-    // Free Call Booked -> Free Call Showed: the Buyer Discount Scorecard goes out by email, same wording for everyone
-    if (lead && /booked/i.test(from?.name ?? "") && /showed/i.test(to?.name ?? "")) {
-      try { await sendScorecard(lead); toast(`Moved in GHL. Scorecard emailed to ${lead.email}`); }
-      catch (e) { toast(`Moved in GHL, but the scorecard email failed: ${e.message}`, "error"); }
-    } else toast("Moved in GHL");
+    // 3.38: no automatic emails. The scorecard is no longer sent by itself on Booked -> Showed.
+    toast("Moved in GHL");
     await load();
   });
   const isLostStage = (st) => /^lost/i.test(st?.name ?? "");
@@ -2931,9 +2928,9 @@ function RequestDepositCard({ e, reload }) {
     if (!window.confirm(`Send ${e.client_name} a €1,000 deposit invoice now? It is credited against Invoice 1.`)) return;
     run(async () => {
       const inv = await rpc("staff_request_deposit", { p_engagement: e.id });
-      await callFn("engagement-send", { kind: "invoice_pdf", invoice_id: inv.id });
+      await callFn("engagement-send", { kind: "invoice_pdf", invoice_id: inv.id, email: false });
       await reload();
-    }, "Deposit invoice issued and emailed to the client");
+    }, "Deposit invoice issued (not emailed; use Email… on the invoice)");
   };
   return (
     <Card title="€1,000 deposit">
@@ -2950,9 +2947,9 @@ function DepositCard({ e, deposit, reload }) {
   const paid = () => run(async () => {
     await rpc("staff_mark_deposit_paid", { p_engagement: e.id, p_reference: ref || null });
     const { data: inv } = await supabase.from("engagement_invoices").select("id").eq("engagement_id", e.id).eq("seq", 0).maybeSingle();
-    if (inv) await callFn("engagement-send", { kind: "receipt", invoice_id: inv.id });
+    if (inv) await callFn("engagement-send", { kind: "receipt", invoice_id: inv.id, email: false });
     await reload();
-  }, "Deposit marked paid, receipt emailed");
+  }, "Deposit marked paid, receipt created (not emailed)");
   const kind = { pending: "warn", claimed: "accent", paid: "ok", credited: "ok", kept: "", refunded: "" }[deposit?.status] ?? "";
   return (
     <Card title="€1,000 deposit" right={deposit && <Chip kind={kind}>{deposit.status === "claimed" ? "client says paid" : deposit.status}</Chip>}>
@@ -3029,10 +3026,8 @@ function LetterCard({ e, reload, agreements }) {
       await reload();
     }, "Terms saved");
   }
-  // the letter goes out by itself the moment the three conditions are met (also from the client's page)
-  useEffect(() => {
-    if (!letter && ready && !autoRan.current) { autoRan.current = true; run(() => callFn("engagement-send", { engagement_id: e.id, kind: "letter" }).then(reload), "Engagement letter generated, signed and sent"); }
-  }, [ready, letter]);
+  // 3.38: nothing goes out by itself. The letter is sent only when Kyriacos presses the button.
+  useEffect(() => { if (ready) autoRan.current = true; }, [ready, letter]);
   const half = Math.min(Number(fee || 0) * 0.5, 5000);
   return (
     <Card title="Engagement letter" right={letter && <Chip kind={letter.status === "signed" ? "ok" : "warn"}>v{letter.version} {letter.status === "signed" ? "signed by both" : "sent, awaiting signature"}</Chip>}>
@@ -3392,12 +3387,12 @@ function Invoices({ invoices, reload }) {
   const [run, busy] = useAction();
   const paid = (id) => run(async () => {
     await rpc("staff_mark_invoice_paid", { p_invoice: id });
-    await callFn("engagement-send", { kind: "receipt", invoice_id: id });
+    await callFn("engagement-send", { kind: "receipt", invoice_id: id, email: false });
     await reload();
-  }, "Marked paid, receipt emailed");
+  }, "Marked paid, receipt created (not emailed)");
   const open = async (path) => window.open(await signedUrl(path), "_blank");
-  const receipt = (id) => run(() => callFn("engagement-send", { kind: "receipt", invoice_id: id }).then(reload), "Receipt created and emailed");
-  const makePdf = (id) => run(() => callFn("engagement-send", { kind: "invoice_pdf", invoice_id: id }).then(reload), "Invoice created and emailed to the client");
+  const receipt = (id) => run(() => callFn("engagement-send", { kind: "receipt", invoice_id: id, email: false }).then(reload), "Receipt created (not emailed)");
+  const makePdf = (id) => run(() => callFn("engagement-send", { kind: "invoice_pdf", invoice_id: id, email: false }).then(reload), "Invoice created (not emailed)");
   const kind = (s) => ({ paid: "ok", issued: "warn", refunded: "", void: "", scheduled: "" })[s];
   return (
     <Card title="Invoices">

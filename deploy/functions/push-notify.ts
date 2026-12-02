@@ -3,7 +3,7 @@
 //   Run every 5 minutes by Supabase Cron (see PART35_CRON.sql). POST with header x-push-secret: <PUSH_SECRET>.
 //   Secrets: VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT (mailto:info@consortiaadvisory.com), PUSH_SECRET,
 //            GHL_SYNC_SECRET (to call send-email), DIGEST_EMAIL (optional, default info@consortiaadvisory.com)
-// Version 2.1 (17 Oct 2026): { test: true } sends a test digest now. Version 2.0 (15 Oct 2026): morning digest; the separate 09:00 overdue ping is gone (the digest carries the overdue count).
+// Version 2.2 (2 Dec 2026): no digest e-mail unless DIGEST_EMAIL is set (push only). Version 2.1 (17 Oct 2026): { test: true } sends a test digest now. Version 2.0 (15 Oct 2026): morning digest; the separate 09:00 overdue ping is gone (the digest carries the overdue count).
 import { createClient } from "npm:@supabase/supabase-js@2";
 import webpush from "npm:web-push@3.6.7";
 
@@ -38,8 +38,11 @@ Deno.serve(async (req) => {
     if (d) {
       const text = digestText(d);
       notes.push({ title: text.title, body: text.body, url: "/app/tasks", tag: "digest" });
-      try { await sendEmail({ to: Deno.env.get("DIGEST_EMAIL") || "info@consortiaadvisory.com", subject: text.title, html: text.html }); out.digest_email = true; }
-      catch (e) { console.warn("digest email", e); out.digest_email = String(e); }
+      // 2.2 (2 Dec 2026): the digest is push only; the e-mail copy is off (set DIGEST_EMAIL to turn it back on)
+      if (Deno.env.get("DIGEST_EMAIL")) {
+        try { await sendEmail({ to: Deno.env.get("DIGEST_EMAIL")!, subject: text.title, html: text.html }); out.digest_email = true; }
+        catch (e) { console.warn("digest email", e); out.digest_email = String(e); }
+      }
       out.digest = true;
     }
   }
