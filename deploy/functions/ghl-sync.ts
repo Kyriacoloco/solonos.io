@@ -7,7 +7,7 @@
 //   new action "note" adds a note to the GHL contact, and the secret header may call move/note (used by engagement-send).
 // Name the function exactly:  ghl-sync   and turn OFF 'Verify JWT'.
 // Secrets: GHL_TOKEN, GHL_LOCATION_ID, GHL_SYNC_SECRET, GHL_PIPELINE, GHL_FROM_STAGE
-// Version 1.8 (11 Dec 2026): a lead with two appointments in the GHL calendar gets call2_at (the later one) for the
+// Version 1.8 (11 Dec 2026): an appointment named "… Consultation 2" / "second call" / "call 2" in the GHL calendar, or the later of two appointments, becomes call2_at for the
 //   "Second Call Booked" column. A date typed in Solonos is kept until GHL has a second appointment. Needs Part 47.
 // Version 1.7 (11 Dec 2026): action "reopen" sets a lost/abandoned/won opportunity back to open in GHL (and moves one that sits
 //   before the first mirrored stage up to it), so a lead can be put back on the board from Solonos.
@@ -241,10 +241,22 @@ async function contactCall(db: Db, contactId: string): Promise<CallInfo> {
   if (!pick) return none;
   const out: CallInfo = { call_at: pick.startTime!, call_status: pick.appointmentStatus ?? null, call_title: pick.title ?? null };
   const asc = [...live].sort((a, b) => a.startTime!.localeCompare(b.startTime!));
+  // (a) the calendar names it: "Nomad Advisory Consultation 2 — …", "second call", "call 2", "2nd …"
+  const named = live.filter((a) => /(consultation|call|meeting|session)\s*(2|two|ii)\b|second|2nd/i.test(a.title ?? "")).sort((a, b) => b.startTime!.localeCompare(a.startTime!))[0];
+  if (named) {
+    out.call2_at = named.startTime!; out.call2_status = named.appointmentStatus ?? null; out.call2_title = named.title ?? null; out.call2_source = "ghl";
+    const others = asc.filter((a) => a.id !== named.id);
+    if (others.length) {   // the first call is the other appointment (next upcoming, else most recent past)
+      const up = others.filter((a) => new Date(a.startTime!).getTime() >= now && !/noshow|no_show/i.test(a.appointmentStatus ?? ""));
+      const first = up[0] ?? others.filter((a) => new Date(a.startTime!).getTime() < now).sort((a, b) => b.startTime!.localeCompare(a.startTime!))[0] ?? others[0];
+      out.call_at = first.startTime!; out.call_status = first.appointmentStatus ?? null; out.call_title = first.title ?? null;
+    }
+    return out;   // with no other appointment, call_at stays the same date; the app shows it once
+  }
+  // (b) two appointments, unnamed: the earliest is the first call, the latest the second (a rebooked no-show is still the first call)
   const first = asc[0], last = asc[asc.length - 1];
-  // a no-show that was rebooked is still the first call, not a second one
   if (asc.length >= 2 && !/noshow|no_show/i.test(first.appointmentStatus ?? "") && new Date(last.startTime!).getTime() - new Date(first.startTime!).getTime() > 3_600_000) {
-    out.call_at = first.startTime!; out.call_status = first.appointmentStatus ?? null; out.call_title = first.title ?? null;   // the first call stays the first
+    out.call_at = first.startTime!; out.call_status = first.appointmentStatus ?? null; out.call_title = first.title ?? null;
     out.call2_at = last.startTime!; out.call2_status = last.appointmentStatus ?? null; out.call2_title = last.title ?? null; out.call2_source = "ghl";
   }
   return out;

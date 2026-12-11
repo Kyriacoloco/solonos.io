@@ -238,7 +238,7 @@ button.step:hover { color: var(--brand); }
 const SUPABASE_URL = "https://uirbiqfkgnfnfugfclmu.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_hrhOfXXHVMivsY0rritFKQ_WhQE2TIl";
 const TURNSTILE_SITE_KEY = "0x4AAAAAAEybfN1dVcW9utbF";   // Cloudflare Turnstile (empty = no captcha)
-const APP_VERSION = "3.40";   // major = big build, minor = small change; shown bottom-left
+const APP_VERSION = "3.41";   // major = big build, minor = small change; shown bottom-left
 // =====================================================================
 
 import React, { Fragment, createContext, useCallback, useContext, useEffect, useRef, useState } from "https://esm.sh/react@18.3.1";
@@ -1700,7 +1700,7 @@ function LeadCard({ l, eng, fu, due, onOpen, draggable }) {
         {l.recordings > 0 && <Chip>Fathom ×{l.recordings}</Chip>}
         {l.builders > 0 && <Chip kind="brand">Builder sent</Chip>}
         {l.lost_reason && <Chip kind="danger">{l.lost_reason}</Chip>}
-        {l.call_at && !isNoShow(l) && <Chip kind={new Date(l.call_at) >= new Date() ? "ok" : ""} title={l.call_title || "Call"}>{callWhen(l.call_at)}</Chip>}
+        {l.call_at && !isNoShow(l) && l.call_at !== l.call2_at && <Chip kind={new Date(l.call_at) >= new Date() ? "ok" : ""} title={l.call_title || "Call"}>{callWhen(l.call_at)}</Chip>}
         {isNoShow(l) && !fu && <Chip kind="danger" title={callWhen(l.call_at)}>No-show</Chip>}
         {l.call2_at && <Chip kind={new Date(l.call2_at) >= new Date() ? "ok" : ""} title={l.call2_source === "ghl" ? "Second call, from the GHL calendar" : "Second call, typed in Solonos"}>Call 2 · {callWhen(l.call2_at)}</Chip>}
         <FollowupChip f={fu} due={due} />
@@ -1893,7 +1893,7 @@ function LeadDrawer({ lead, engagement, onClose, reload, stages, onMove, fu, clo
         <dt>Company</dt><dd>{lead.company || "—"}</dd>
         <dt>Email</dt><dd>{lead.email || "—"}</dd>
         <dt>Phone</dt><dd>{lead.phone || "—"}</dd>
-        {lead.call_at && <><dt>Call</dt><dd>{callWhen(lead.call_at, true)}{lead.call_status && <span className="muted"> · {lead.call_status.replace(/_/g, " ")}</span>}</dd></>}
+        {lead.call_at && lead.call_at !== lead.call2_at && <><dt>Call</dt><dd>{callWhen(lead.call_at, true)}{lead.call_status && <span className="muted"> · {lead.call_status.replace(/_/g, " ")}</span>}</dd></>}
         {onCall2 && <><dt>Second call</dt><dd>
           <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
             <input type="datetime-local" value={c2} onChange={(e) => setC2(e.target.value)} style={{ padding: "4px 8px", borderRadius: 6, border: "1px solid var(--border)", font: "inherit" }} />
