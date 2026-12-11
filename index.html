@@ -238,7 +238,7 @@ button.step:hover { color: var(--brand); }
 const SUPABASE_URL = "https://uirbiqfkgnfnfugfclmu.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_hrhOfXXHVMivsY0rritFKQ_WhQE2TIl";
 const TURNSTILE_SITE_KEY = "0x4AAAAAAEybfN1dVcW9utbF";   // Cloudflare Turnstile (empty = no captcha)
-const APP_VERSION = "3.39";   // major = big build, minor = small change; shown bottom-left
+const APP_VERSION = "3.40";   // major = big build, minor = small change; shown bottom-left
 // =====================================================================
 
 import React, { Fragment, createContext, useCallback, useContext, useEffect, useRef, useState } from "https://esm.sh/react@18.3.1";
@@ -549,6 +549,7 @@ function Soon() {
 function Leads() {
   const [stages, setStages] = useState([]);
   const [leads, setLeads] = useState([]);
+  const [pendingCall2, setPendingCall2] = useState(null);   // 3.40: lead id dropped on the Second Call Booked column
   const [closed, setClosed] = useState([]);        // 3.39: leads GHL marked lost / abandoned / won, or kept before the first mirrored stage
   const [engByOpp, setEngByOpp] = useState({});
   const [lastSync, setLastSync] = useState(null);
@@ -568,7 +569,7 @@ function Leads() {
   useEffect(() => { supabase.from("app_settings").select("value").eq("key", "leads_board").maybeSingle().then(({ data }) => setLayout(data?.value ?? null)); }, []);
 
   const load = useCallback(async () => {
-    const [s, l, e, sy, fu, dt, cl] = await Promise.all([
+    const [s, l, e, sy, fu, dt, cl, c2r] = await Promise.all([
       supabase.from("pipeline_stages").select("*").order("position"),
       supabase.from("leads_list").select("*").order("ghl_updated_at", { ascending: false }),
       supabase.from("engagements").select("id, opportunity_id, stage").not("opportunity_id", "is", null),
@@ -576,10 +577,13 @@ function Leads() {
       supabase.from("followups").select("*").in("status", ["active", "checkin", "quiet"]).not("opportunity_id", "is", null),
       supabase.from("tasks_board").select("id, opportunity_id, kind, channel, due_on, due_time, step, steps_total, followup_id").not("opportunity_id", "is", null).lte("due_on", new Date().toISOString().slice(0, 10)).order("due_on"),
       supabase.from("leads_closed").select("*").order("ghl_updated_at", { ascending: false }),
+      supabase.from("opportunities").select("ghl_id, call2_at, call2_status, call2_title, call2_source").not("call2_at", "is", null),   // 3.40: second call
     ]);
+    const c2 = Object.fromEntries((c2r.data ?? []).map((x) => [x.ghl_id, x]));
+    const withCall2 = (rows) => rows.map((x) => ({ ...x, ...(c2[x.ghl_id] ?? {}) }));
     setStages(s.data ?? []);
-    setLeads(l.data ?? []);
-    setClosed(cl.data ?? []);
+    setLeads(withCall2(l.data ?? []));
+    setClosed(withCall2(cl.data ?? []));
     setFus(fu.data ?? []);
     const d = {}; for (const t of dt.data ?? []) if (!d[t.opportunity_id]) d[t.opportunity_id] = t; setDueToday(d);
     setEngByOpp(Object.fromEntries((e.data ?? []).map((x) => [x.opportunity_id, x])));
@@ -621,6 +625,12 @@ function Leads() {
     toast("Moved in GHL");
     await load();
   });
+  // 3.40: second call date, typed by hand (GHL's own second appointment overrides it on the next sync)
+  const setCall2 = (ghlId, iso) => run(async () => {
+    await rpc("set_second_call", { p_opportunity_id: ghlId, p_at: iso, p_title: iso ? "Second call" : null });
+    toast(iso ? "Second call saved" : "Second call cleared");
+    await load();
+  });
   // 3.39: put a lead that GHL closed (lost / abandoned / won) or never let onto the board back on it
   const reopen = (ghlId) => run(async () => {
     const { data, error } = await supabase.functions.invoke("ghl-sync", { body: { action: "reopen", opportunity_id: ghlId } });
@@ -642,20 +652,26 @@ function Leads() {
     if (ok && reason) await run(() => rpc("set_lost_reason", { p_opportunity_id: id, p_reason: reason }).then(load));
     if (ok && after) await after();
   };
-  const col = (title, rows, stageId) => (
+  const col = ({ title, rows, stageId, call2 }) => (
     <div className="col" key={title} style={{ opacity: moving ? .7 : 1 }}
-      onDragOver={(ev) => { if (stageId) { ev.preventDefault(); ev.dataTransfer.dropEffect = "move"; } }}
-      onDrop={(ev) => { if (!stageId) return; ev.preventDefault(); const id = ev.dataTransfer.getData("text/plain"); if (id) dropTo(id, stageId); }}>
+      onDragOver={(ev) => { if (stageId || call2) { ev.preventDefault(); ev.dataTransfer.dropEffect = "move"; } }}
+      onDrop={(ev) => { if (!stageId && !call2) return; ev.preventDefault(); const id = ev.dataTransfer.getData("text/plain"); if (!id) return; if (call2) setPendingCall2(id); else dropTo(id, stageId); }}>
       <h3>{title}<span>{rows.length}</span></h3>
-      {rows.map((l) => <LeadCard key={l.ghl_id} l={l} eng={engOf(l)} fu={fuOf(l)} due={dueToday[l.ghl_id]} onOpen={() => setOpen(l)} draggable={!!stageId} />)}
+      {rows.map((l) => <LeadCard key={l.ghl_id} l={l} eng={engOf(l)} fu={fuOf(l)} due={dueToday[l.ghl_id]} onOpen={() => setOpen(l)} draggable={!!stageId || !!call2} />)}
     </div>
   );
+  // 3.40: a lead with a second call sits in its own column (unless GHL already closed it), right after Full Offer Made
+  const inCall2 = (l) => !!l.call2_at && !/^(lost|won|disqualif)/i.test(l.stage_name ?? "");
+  const stageCols = shownStages.map((st) => ({ key: st.ghl_id, title: st.name, rows: inGhl.filter((l) => l.stage_id === st.ghl_id && !inCall2(l)), stageId: st.ghl_id }));
+  const call2Col = { key: "__call2", title: "Second Call Booked", rows: inGhl.filter(inCall2).sort((a, b) => String(a.call2_at).localeCompare(String(b.call2_at))), call2: true };
+  const afterIdx = (() => { const i = stageCols.findIndex((c) => /full offer/i.test(c.title)); if (i >= 0) return i; const j = stageCols.findIndex((c) => /showed/i.test(c.title)); return j >= 0 ? j : stageCols.length - 1; })();
+  stageCols.splice(afterIdx + 1, 0, call2Col);
   const allCols = [
-    ...shownStages.map((st) => ({ key: st.ghl_id, title: st.name, rows: inGhl.filter((l) => l.stage_id === st.ghl_id), stageId: st.ghl_id })),
+    ...stageCols,
     { key: "__invited", title: "Invited", rows: leads.filter((l) => engOf(l) && SENT.includes(engOf(l).stage)) },
     { key: "__engaged", title: "Engaged", rows: leads.filter((l) => engOf(l) && ENGAGED.includes(engOf(l).stage)) },
   ];
-  const matchesQ = (l) => { const t = q.trim().toLowerCase(); if (!t) return true; const hay = [l.name, l.first_name, l.last_name, l.email, l.phone, l.company, l.stage_name, l.country, l.source, l.lost_reason, engOf(l) ? stageLabel(engOf(l).stage) : "", typeof l.custom === "object" ? JSON.stringify(l.custom) : l.custom].filter(Boolean).join(" ").toLowerCase(); return t.split(/\s+/).every((w) => hay.includes(w)); };
+  const matchesQ = (l) => { const t = q.trim().toLowerCase(); if (!t) return true; const hay = [l.name, l.first_name, l.last_name, l.email, l.phone, l.company, l.stage_name, l.call2_at ? "second call" : "", l.country, l.source, l.lost_reason, engOf(l) ? stageLabel(engOf(l).stage) : "", typeof l.custom === "object" ? JSON.stringify(l.custom) : l.custom].filter(Boolean).join(" ").toLowerCase(); return t.split(/\s+/).every((w) => hay.includes(w)); };
   const cols = applyBoardLayout(allCols, layout).map((c) => ({ ...c, rows: c.rows.filter((l) => (!onlyDue || dueToday[l.ghl_id]) && matchesQ(l)) }));
   const dueCount = leads.filter((l) => dueToday[l.ghl_id]).length;
   const colNames = cols.map((c) => [c.title, c.rows.length]);
@@ -687,14 +703,15 @@ function Leads() {
         {colNames.map(([n, c], i) => <button key={n} className={i === activeCol ? "on" : ""} onClick={() => goCol(i)}>{n} · {c}</button>)}
       </div>
       <div className="board" ref={boardRef} onScroll={onBoardScroll}>
-        {cols.map((c) => col(c.title, c.rows, c.stageId))}
+        {cols.map((c) => col(c))}
       </div>
       </>}
       <ClosedInGhl rows={closed.filter(matchesQ)} total={closed.length} searching={!!q.trim()} engOf={engOf} onOpen={setOpen} onReopen={reopen} busy={moving} />
       {open && <LeadDrawer lead={open} engagement={engByOpp[open.ghl_id]} onClose={() => setOpen(null)} reload={load} fu={fuOf(open)}
         stages={shownStages} onMove={(stageId) => { const id = open.ghl_id; setOpen(null); dropTo(id, stageId); }}
-        closedStatus={open.ghl_status} onReopen={() => reopen(open.ghl_id)} />}
+        closedStatus={open.ghl_status} onReopen={() => reopen(open.ghl_id)} onCall2={(iso) => setCall2(open.ghl_id, iso)} />}
       {pendingLost && <LostReasonDialog onPick={lostWithReason} onCancel={() => setPendingLost(null)} />}
+      {pendingCall2 && <SecondCallDialog lead={leads.find((x) => x.ghl_id === pendingCall2)} onPick={(iso) => { const id = pendingCall2; setPendingCall2(null); setCall2(id, iso); }} onCancel={() => setPendingCall2(null)} />}
     </>
   );
 }
@@ -819,6 +836,31 @@ function LeadsList({ rows, engOf, onOpen }) {
 }
 
 /** Asked once when a lead is dragged to Lost / Not Now. The reason feeds the "Why lost" column on Reports. */
+/** 3.40: date and time of the second call, when a card is dropped on the Second Call Booked column. */
+function SecondCallDialog({ lead, onPick, onCancel }) {
+  const [when, setWhen] = useState(() => { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(12, 0, 0, 0); return toLocalInput(d); });
+  useEffect(() => {
+    const k = (e) => e.key === "Escape" && onCancel();
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [onCancel]);
+  return (
+    <div className="modal-bg" onClick={onCancel}>
+      <div className="modal" role="dialog" aria-label="When is the second call?" onClick={(e) => e.stopPropagation()}>
+        <h2>When is the second call?</h2>
+        <p className="muted small" style={{ margin: "4px 0 10px" }}>{lead ? lead.name.split("|")[0].trim() : "This lead"} moves to Second Call Booked. If the call is booked in the GHL calendar, the sync fills this by itself.</p>
+        <input type="datetime-local" value={when} onChange={(e) => setWhen(e.target.value)} style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", font: "inherit", width: "100%" }} />
+        <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
+          <button className="btn" onClick={onCancel}>Cancel</button>
+          <button className="btn primary" disabled={!when} onClick={() => onPick(new Date(when).toISOString())}>Save</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+/** Date for an <input type="datetime-local">, in the browser's time zone. */
+const toLocalInput = (d) => { const p = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
+
 function LostReasonDialog({ onPick, onCancel }) {
   const [pick, setPick] = useState("");
   useEffect(() => {
@@ -1660,6 +1702,7 @@ function LeadCard({ l, eng, fu, due, onOpen, draggable }) {
         {l.lost_reason && <Chip kind="danger">{l.lost_reason}</Chip>}
         {l.call_at && !isNoShow(l) && <Chip kind={new Date(l.call_at) >= new Date() ? "ok" : ""} title={l.call_title || "Call"}>{callWhen(l.call_at)}</Chip>}
         {isNoShow(l) && !fu && <Chip kind="danger" title={callWhen(l.call_at)}>No-show</Chip>}
+        {l.call2_at && <Chip kind={new Date(l.call2_at) >= new Date() ? "ok" : ""} title={l.call2_source === "ghl" ? "Second call, from the GHL calendar" : "Second call, typed in Solonos"}>Call 2 · {callWhen(l.call2_at)}</Chip>}
         <FollowupChip f={fu} due={due} />
         {eng && <Chip kind={eng.stage === "declined" ? "danger" : "accent"}>{stageLabel(eng.stage)}</Chip>}
       </div>
@@ -1774,7 +1817,8 @@ function Head({ lastSync, count, reload }) {
   );
 }
 
-function LeadDrawer({ lead, engagement, onClose, reload, stages, onMove, fu, closedStatus, onReopen }) {
+function LeadDrawer({ lead, engagement, onClose, reload, stages, onMove, fu, closedStatus, onReopen, onCall2 }) {
+  const [c2, setC2] = useState(lead.call2_at ? toLocalInput(new Date(lead.call2_at)) : "");   // 3.40: second call, editable
   const nav = useNavigate();
   const [run, busy] = useAction();
   const [recs, setRecs] = useState([]);
@@ -1850,6 +1894,14 @@ function LeadDrawer({ lead, engagement, onClose, reload, stages, onMove, fu, clo
         <dt>Email</dt><dd>{lead.email || "—"}</dd>
         <dt>Phone</dt><dd>{lead.phone || "—"}</dd>
         {lead.call_at && <><dt>Call</dt><dd>{callWhen(lead.call_at, true)}{lead.call_status && <span className="muted"> · {lead.call_status.replace(/_/g, " ")}</span>}</dd></>}
+        {onCall2 && <><dt>Second call</dt><dd>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <input type="datetime-local" value={c2} onChange={(e) => setC2(e.target.value)} style={{ padding: "4px 8px", borderRadius: 6, border: "1px solid var(--border)", font: "inherit" }} />
+            {c2 && (!lead.call2_at || toLocalInput(new Date(lead.call2_at)) !== c2) && <button className="btn" disabled={busy} onClick={() => onCall2(new Date(c2).toISOString())}>Save</button>}
+            {lead.call2_at && <button className="btn" disabled={busy} onClick={() => { setC2(""); onCall2(null); }}>Clear</button>}
+          </div>
+          {lead.call2_at && <div className="muted small">{lead.call2_source === "ghl" ? "From the GHL calendar" : "Typed in Solonos"}{lead.call2_status && ` · ${lead.call2_status.replace(/_/g, " ")}`}. The card sits in Second Call Booked.</div>}
+        </dd></>}
         {lead.lost_at && <><dt>Why lost</dt><dd>
           <select value={lead.lost_reason ?? ""} disabled={busy}
             onChange={(ev) => run(() => rpc("set_lost_reason", { p_opportunity_id: lead.ghl_id, p_reason: ev.target.value }).then(reload), "Reason saved")}>
@@ -3528,7 +3580,8 @@ function describe(f, who = "Client") {
 function applyBoardLayout(cols, layout) {
   if (!layout) return cols;
   const order = layout.order ?? [], hidden = new Set(layout.hidden ?? []);
-  const rank = (c, i) => { const k = order.indexOf(c.key); return k === -1 ? 1000 + i : k; };
+  // a column the saved layout doesn't know (e.g. Second Call Booked, added later) stays right after its default neighbour
+  const rank = (c, i) => { const k = order.indexOf(c.key); if (k !== -1) return k; for (let j = i - 1; j >= 0; j--) { const kk = order.indexOf(cols[j].key); if (kk !== -1) return kk + 0.5 + i / 10000; } return -1 + i / 10000; };
   return cols.map((c, i) => ({ c, r: rank(c, i) })).sort((a, b) => a.r - b.r).map((x) => x.c).filter((c) => !hidden.has(c.key));
 }
 
@@ -3557,6 +3610,7 @@ function BoardSettings() {
         supabase.from("app_settings").select("value").eq("key", "leads_board").maybeSingle(),
       ]);
       const base = [...(st ?? []).map((x) => ({ key: x.ghl_id, title: x.name })), { key: "__invited", title: "Invited" }, { key: "__engaged", title: "Engaged" }];
+      const fo = base.findIndex((x) => /full offer/i.test(x.title)); base.splice((fo >= 0 ? fo : 0) + 1, 0, { key: "__call2", title: "Second Call Booked" });   // 3.40
       const layout = saved?.value ?? null, hidden = new Set(layout?.hidden ?? []);
       const ordered = layout ? applyBoardLayout(base, { order: layout.order }) : base;
       setRows(ordered.map((r) => ({ ...r, hidden: hidden.has(r.key) })));

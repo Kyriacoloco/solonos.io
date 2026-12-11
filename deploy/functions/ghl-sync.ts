@@ -7,6 +7,8 @@
 //   new action "note" adds a note to the GHL contact, and the secret header may call move/note (used by engagement-send).
 // Name the function exactly:  ghl-sync   and turn OFF 'Verify JWT'.
 // Secrets: GHL_TOKEN, GHL_LOCATION_ID, GHL_SYNC_SECRET, GHL_PIPELINE, GHL_FROM_STAGE
+// Version 1.8 (11 Dec 2026): a lead with two appointments in the GHL calendar gets call2_at (the later one) for the
+//   "Second Call Booked" column. A date typed in Solonos is kept until GHL has a second appointment. Needs Part 47.
 // Version 1.7 (11 Dec 2026): action "reopen" sets a lost/abandoned/won opportunity back to open in GHL (and moves one that sits
 //   before the first mirrored stage up to it), so a lead can be put back on the board from Solonos.
 // Version 1.6 (6 Nov 2026): back to GHL_FROM_STAGE (Replied / Engaged onwards); GHL_ALL_STAGES=yes would mirror every stage. New Meta Lead stays in GHL.
@@ -211,9 +213,11 @@ function withZone(t: string): string {
 }
 let appointmentsBlocked = false;   // set when the token lacks the calendar scope, so we stop asking
 
-/** The lead's call: the next upcoming appointment that is not cancelled, else the most recent past one. */
-async function contactCall(db: Db, contactId: string): Promise<{ call_at: string | null; call_status: string | null; call_title: string | null }> {
-  const none = { call_at: null, call_status: null, call_title: null };
+type CallInfo = { call_at: string | null; call_status: string | null; call_title: string | null; call2_at?: string; call2_status?: string | null; call2_title?: string | null; call2_source?: string };
+/** The lead's call: the next upcoming appointment that is not cancelled, else the most recent past one.
+ *  1.8: with two or more live appointments, the latest one is the second call (call2_*), the earliest stays the first. */
+async function contactCall(db: Db, contactId: string): Promise<CallInfo> {
+  const none: CallInfo = { call_at: null, call_status: null, call_title: null };
   if (appointmentsBlocked) return none;
   let events: GhlAppointment[] = [];
   try {
@@ -235,7 +239,15 @@ async function contactCall(db: Db, contactId: string): Promise<{ call_at: string
   const past = live.filter((a) => new Date(a.startTime!).getTime() < now).sort((a, b) => b.startTime!.localeCompare(a.startTime!));
   const pick = upcoming[0] ?? past[0];
   if (!pick) return none;
-  return { call_at: pick.startTime!, call_status: pick.appointmentStatus ?? null, call_title: pick.title ?? null };
+  const out: CallInfo = { call_at: pick.startTime!, call_status: pick.appointmentStatus ?? null, call_title: pick.title ?? null };
+  const asc = [...live].sort((a, b) => a.startTime!.localeCompare(b.startTime!));
+  const first = asc[0], last = asc[asc.length - 1];
+  // a no-show that was rebooked is still the first call, not a second one
+  if (asc.length >= 2 && !/noshow|no_show/i.test(first.appointmentStatus ?? "") && new Date(last.startTime!).getTime() - new Date(first.startTime!).getTime() > 3_600_000) {
+    out.call_at = first.startTime!; out.call_status = first.appointmentStatus ?? null; out.call_title = first.title ?? null;   // the first call stays the first
+    out.call2_at = last.startTime!; out.call2_status = last.appointmentStatus ?? null; out.call2_title = last.title ?? null; out.call2_source = "ghl";
+  }
+  return out;
 }
 
 async function upsertOpportunity(db: Db, o: GhlOpportunity) {
@@ -245,7 +257,8 @@ async function upsertOpportunity(db: Db, o: GhlOpportunity) {
     const stale = !data || Date.now() - new Date(data.synced_at).getTime() > 86_400_000;
     if (stale) await upsertContact(db, await ghl.contact(o.contactId));
   }
-  const call = o.contactId ? await contactCall(db, o.contactId) : { call_at: null, call_status: null, call_title: null };
+  const call: CallInfo = o.contactId ? await contactCall(db, o.contactId) : { call_at: null, call_status: null, call_title: null };
+  // call2_* only when GHL has a second appointment; otherwise the columns are left as they are (a date typed in Solonos survives)
   await db.from("opportunities").upsert({
     ghl_id: o.id, contact_id: o.contactId ?? null, name: o.name ?? "(unnamed)",
     stage_id: o.pipelineStageId ?? null, status: o.status ?? "open",
