@@ -9,7 +9,7 @@ declare
   def text;
   new_def text;
 begin
-  def := pg_get_viewdef('public.leads_board'::regclass, true);
+  def := rtrim(btrim(pg_get_viewdef('public.leads_board'::regclass, true)), ';');
   new_def := regexp_replace(def, 'o\.status\s*=\s*''open''::text', 'o.status <> ''open''::text', 'g');
   if new_def = def then
     raise exception 'leads_board: the status = open filter was not found; leads_closed not created';
