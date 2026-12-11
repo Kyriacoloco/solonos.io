@@ -7,6 +7,8 @@
 //   new action "note" adds a note to the GHL contact, and the secret header may call move/note (used by engagement-send).
 // Name the function exactly:  ghl-sync   and turn OFF 'Verify JWT'.
 // Secrets: GHL_TOKEN, GHL_LOCATION_ID, GHL_SYNC_SECRET, GHL_PIPELINE, GHL_FROM_STAGE
+// Version 1.7 (11 Dec 2026): action "reopen" sets a lost/abandoned/won opportunity back to open in GHL (and moves one that sits
+//   before the first mirrored stage up to it), so a lead can be put back on the board from Solonos.
 // Version 1.6 (6 Nov 2026): back to GHL_FROM_STAGE (Replied / Engaged onwards); GHL_ALL_STAGES=yes would mirror every stage. New Meta Lead stays in GHL.
 // Token scopes: View Contacts, View Opportunities, View Locations, View Custom Fields
 
@@ -120,6 +122,14 @@ async function moveOpportunity(id: string, stageId: string): Promise<void> {
   if (!res.ok) throw new Error(`GHL ${res.status} moving opportunity: ${await res.text()}`);
 }
 
+/** 1.7: status "open" | "won" | "lost" | "abandoned"; optionally a stage at the same time. */
+async function setOpportunityStatus(id: string, status: string, stageId?: string): Promise<void> {
+  const body: Record<string, string> = { status };
+  if (stageId) body.pipelineStageId = stageId;
+  const res = await fetch(`${BASE}/opportunities/${id}`, { method: "PUT", headers: { ...headers(), "content-type": "application/json" }, body: JSON.stringify(body) });
+  if (!res.ok) throw new Error(`GHL ${res.status} setting opportunity status: ${await res.text()}`);
+}
+
 async function updateContact(contactId: string, fields: Record<string, string>): Promise<void> {
   const res = await fetch(`${BASE}/contacts/${contactId}`, { method: "PUT", headers: { ...headers(), "content-type": "application/json" }, body: JSON.stringify(fields) });
   if (!res.ok) throw new Error(`GHL ${res.status} updating contact: ${await res.text()}`);
@@ -145,7 +155,7 @@ async function contact(id: string): Promise<GhlContact> {
   const r = await get<{ contact: GhlContact }>(`/contacts/${id}`);
   return r.contact;
 }
-const ghl = { pipelines, searchOpportunities, opportunity, contact, customFields, moveOpportunity, addContactNote, updateContact };
+const ghl = { pipelines, searchOpportunities, opportunity, contact, customFields, moveOpportunity, setOpportunityStatus, addContactNote, updateContact };
 
 
 // ghl-sync — mirrors one GHL pipeline into pipeline_stages / contacts / opportunities.
@@ -392,6 +402,27 @@ Deno.serve(async (req) => {
         await upsertOpportunity(db, o);
         await db.from("sync_log").insert({ kind: "webhook", event: "move", ok: true, detail: { id: b.opportunity_id, stage: stageId } });
         return json({ ok: true });
+      } catch (e) {
+        return json({ ok: false, error: String(e) }, 500);
+      }
+    }
+    if (b?.action === "reopen") {   // 1.7: back from lost / abandoned / won (or from before the first mirrored stage) onto the board
+      if (!(await trusted())) return json({ error: "staff only" }, 403);
+      try {
+        const id = String(b.opportunity_id);
+        const pipeline = await pickPipeline();
+        let stageId = b.stage_id ? String(b.stage_id) : "";
+        const current = await ghl.opportunity(id);
+        if (!stageId && !stageAllowed(current.pipelineStageId, pipeline.stages)) {
+          // it sits before the first mirrored stage (e.g. New Meta Lead): lift it to that stage so it shows on the board
+          const start = pipeline.stages.find((s) => s.name.toLowerCase() === fromStage());
+          if (start) stageId = start.id;
+        }
+        await ghl.setOpportunityStatus(id, "open", stageId || undefined);
+        const o = await ghl.opportunity(id);
+        await upsertOpportunity(db, o);   // status comes back as "open"
+        await db.from("sync_log").insert({ kind: "webhook", event: "reopen", ok: true, detail: { id, was: current.status, stage: o.pipelineStageId } });
+        return json({ ok: true, status: o.status, stage: o.pipelineStageId });
       } catch (e) {
         return json({ ok: false, error: String(e) }, 500);
       }

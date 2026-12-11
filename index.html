@@ -238,7 +238,7 @@ button.step:hover { color: var(--brand); }
 const SUPABASE_URL = "https://uirbiqfkgnfnfugfclmu.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_hrhOfXXHVMivsY0rritFKQ_WhQE2TIl";
 const TURNSTILE_SITE_KEY = "0x4AAAAAAEybfN1dVcW9utbF";   // Cloudflare Turnstile (empty = no captcha)
-const APP_VERSION = "3.38";   // major = big build, minor = small change; shown bottom-left
+const APP_VERSION = "3.39";   // major = big build, minor = small change; shown bottom-left
 // =====================================================================
 
 import React, { Fragment, createContext, useCallback, useContext, useEffect, useRef, useState } from "https://esm.sh/react@18.3.1";
@@ -549,6 +549,7 @@ function Soon() {
 function Leads() {
   const [stages, setStages] = useState([]);
   const [leads, setLeads] = useState([]);
+  const [closed, setClosed] = useState([]);        // 3.39: leads GHL marked lost / abandoned / won, or kept before the first mirrored stage
   const [engByOpp, setEngByOpp] = useState({});
   const [lastSync, setLastSync] = useState(null);
   const [open, setOpen] = useState(null);
@@ -567,16 +568,18 @@ function Leads() {
   useEffect(() => { supabase.from("app_settings").select("value").eq("key", "leads_board").maybeSingle().then(({ data }) => setLayout(data?.value ?? null)); }, []);
 
   const load = useCallback(async () => {
-    const [s, l, e, sy, fu, dt] = await Promise.all([
+    const [s, l, e, sy, fu, dt, cl] = await Promise.all([
       supabase.from("pipeline_stages").select("*").order("position"),
       supabase.from("leads_list").select("*").order("ghl_updated_at", { ascending: false }),
       supabase.from("engagements").select("id, opportunity_id, stage").not("opportunity_id", "is", null),
       supabase.from("sync_log").select("received_at, ok, kind").eq("ok", true).order("id", { ascending: false }).limit(1).maybeSingle(),
       supabase.from("followups").select("*").in("status", ["active", "checkin", "quiet"]).not("opportunity_id", "is", null),
       supabase.from("tasks_board").select("id, opportunity_id, kind, channel, due_on, due_time, step, steps_total, followup_id").not("opportunity_id", "is", null).lte("due_on", new Date().toISOString().slice(0, 10)).order("due_on"),
+      supabase.from("leads_closed").select("*").order("ghl_updated_at", { ascending: false }),
     ]);
     setStages(s.data ?? []);
     setLeads(l.data ?? []);
+    setClosed(cl.data ?? []);
     setFus(fu.data ?? []);
     const d = {}; for (const t of dt.data ?? []) if (!d[t.opportunity_id]) d[t.opportunity_id] = t; setDueToday(d);
     setEngByOpp(Object.fromEntries((e.data ?? []).map((x) => [x.opportunity_id, x])));
@@ -590,7 +593,7 @@ function Leads() {
     if (id && leads.length) { const l = leads.find((x) => x.ghl_id === id); if (l) setOpen({ ...l, _convert: q.get("convert") === "1" }); }
   }, [loc.search, leads]);
   // keep the open drawer in step with fresh data
-  useEffect(() => { if (open) { const l = leads.find((x) => x.ghl_id === open.ghl_id); if (l && l !== open) setOpen({ ...l, _convert: open._convert }); } }, [leads]);  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (open) { const l = leads.find((x) => x.ghl_id === open.ghl_id) ?? closed.find((x) => x.ghl_id === open.ghl_id); if (l && l !== open) setOpen({ ...l, _convert: open._convert }); } }, [leads, closed]);  // eslint-disable-line react-hooks/exhaustive-deps
   const fuByOpp = Object.fromEntries(fus.map((f) => [f.opportunity_id, f]));
   const fuOf = (l) => fuByOpp[l.ghl_id];
 
@@ -616,6 +619,15 @@ function Leads() {
     if (data?.ok === false) throw new Error(data.error);
     // 3.38: no automatic emails. The scorecard is no longer sent by itself on Booked -> Showed.
     toast("Moved in GHL");
+    await load();
+  });
+  // 3.39: put a lead that GHL closed (lost / abandoned / won) or never let onto the board back on it
+  const reopen = (ghlId) => run(async () => {
+    const { data, error } = await supabase.functions.invoke("ghl-sync", { body: { action: "reopen", opportunity_id: ghlId } });
+    if (error) throw new Error((await error.context?.json?.().catch(() => null))?.error ?? error.message);
+    if (data?.ok === false) throw new Error(data.error);
+    toast("Reopened in GHL, back on the board");
+    setOpen(null);
     await load();
   });
   const isLostStage = (st) => /^lost/i.test(st?.name ?? "");
@@ -678,10 +690,59 @@ function Leads() {
         {cols.map((c) => col(c.title, c.rows, c.stageId))}
       </div>
       </>}
+      <ClosedInGhl rows={closed.filter(matchesQ)} total={closed.length} searching={!!q.trim()} engOf={engOf} onOpen={setOpen} onReopen={reopen} busy={moving} />
       {open && <LeadDrawer lead={open} engagement={engByOpp[open.ghl_id]} onClose={() => setOpen(null)} reload={load} fu={fuOf(open)}
-        stages={shownStages} onMove={(stageId) => { const id = open.ghl_id; setOpen(null); dropTo(id, stageId); }} />}
+        stages={shownStages} onMove={(stageId) => { const id = open.ghl_id; setOpen(null); dropTo(id, stageId); }}
+        closedStatus={open.ghl_status} onReopen={() => reopen(open.ghl_id)} />}
       {pendingLost && <LostReasonDialog onPick={lostWithReason} onCancel={() => setPendingLost(null)} />}
     </>
+  );
+}
+
+/** 3.39: what GHL did with a lead that is no longer on the board. */
+const closedLabel = (l) => l.ghl_status === "filtered" ? `Still in ${l.stage_name || "an earlier stage"} in GHL` : `${l.ghl_status === "won" ? "Won" : l.ghl_status === "abandoned" ? "Abandoned" : "Lost"} in GHL`;
+
+/** 3.39: leads GHL marked lost / abandoned / won, or that sit before the first mirrored stage. Nothing is ever deleted; this is where they live. */
+function ClosedInGhl({ rows, total, searching, engOf, onOpen, onReopen, busy }) {
+  const [show, setShow] = useState(false);
+  const openIt = show || (searching && rows.length > 0);
+  if (!total) return null;
+  return (
+    <div style={{ marginTop: 20, paddingTop: 12, borderTop: "1px solid var(--border-sub)" }}>
+      <div className="row" style={{ gap: 10, alignItems: "baseline", flexWrap: "wrap" }}>
+        <h3 style={{ margin: 0 }}>Closed in GHL <span className="muted small" style={{ fontWeight: 400 }}>{searching ? `${rows.length} of ${total}` : total}</span></h3>
+        <button className="btn" onClick={() => setShow((v) => !v)}>{openIt ? "Hide" : "Show"}</button>
+        <span className="muted small hide-sm">Marked lost, abandoned or won in GHL, or still before the first stage Solonos follows. Kept with their history; Reopen puts them back on the board.</span>
+      </div>
+      {openIt && (rows.length ? <div className="stack" style={{ gap: 6, marginTop: 8, opacity: busy ? .7 : 1 }}>
+        {rows.map((l) => {
+          const eng = engOf?.(l);
+          return (
+            <div key={l.ghl_id} className="leadrow" onClick={() => onOpen(l)} style={{ borderLeft: "4px solid var(--border-sub)" }}>
+              <div style={{ minWidth: 0 }}>
+                <div className="row" style={{ gap: 8, alignItems: "baseline", flexWrap: "wrap" }}>
+                  <span style={{ fontWeight: 700 }}>{(l.name || "").split("|")[0].trim()}</span>
+                  <span className="muted small">{l.company || [l.first_name, l.last_name].filter(Boolean).join(" ")}</span>
+                  {l.email && <span className="muted small hide-sm">{l.email}</span>}
+                </div>
+                <div className="row" style={{ gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+                  <Chip kind={l.ghl_status === "won" ? "ok" : l.ghl_status === "filtered" ? "" : "danger"}>{closedLabel(l)}</Chip>
+                  {l.ghl_status !== "filtered" && l.stage_name && <Chip title="Last stage before it was closed">{l.stage_name}</Chip>}
+                  {eng && <Chip kind="accent">{stageLabel(eng.stage)}</Chip>}
+                  {l.lost_reason && <Chip title="Reason noted in Solonos">{l.lost_reason}</Chip>}
+                  {l.recordings > 0 && <Chip>{l.recordings} call{l.recordings > 1 ? "s" : ""} recorded</Chip>}
+                  {l.builders > 0 && <Chip kind="brand">Builder sent</Chip>}
+                </div>
+              </div>
+              <div className="leadrow-right">
+                <div className="muted small">{l.ghl_updated_at ? `in GHL ${ago(l.ghl_updated_at)}` : ""}</div>
+                <button className="btn" style={{ marginTop: 4 }} disabled={busy} onClick={(ev) => { ev.stopPropagation(); onReopen(l.ghl_id); }}>Reopen in GHL</button>
+              </div>
+            </div>
+          );
+        })}
+      </div> : <p className="muted small" style={{ marginTop: 8 }}>No closed lead matches the search.</p>)}
+    </div>
   );
 }
 
@@ -1713,7 +1774,7 @@ function Head({ lastSync, count, reload }) {
   );
 }
 
-function LeadDrawer({ lead, engagement, onClose, reload, stages, onMove, fu }) {
+function LeadDrawer({ lead, engagement, onClose, reload, stages, onMove, fu, closedStatus, onReopen }) {
   const nav = useNavigate();
   const [run, busy] = useAction();
   const [recs, setRecs] = useState([]);
@@ -1754,7 +1815,13 @@ function LeadDrawer({ lead, engagement, onClose, reload, stages, onMove, fu }) {
 
   return (
     <Drawer title={lead.name} sub={lead.stage_name} onClose={onClose}>
-      {!engagement && stages?.length > 0 && onMove && (
+      {closedStatus && (   // 3.39: a lead GHL closed, or never let onto the board
+        <div className="row between" style={{ gap: 10, margin: "12px 0 0", padding: "10px 12px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", flexWrap: "wrap" }}>
+          <div className="small"><b>{closedLabel(lead)}</b>{lead.ghl_updated_at && <span className="muted"> · {ago(lead.ghl_updated_at)}</span>}<div className="muted">Everything is kept. Reopen puts it back on the board and sets it to open in GHL.</div></div>
+          {onReopen && <button className="btn primary" disabled={busy} onClick={onReopen}>Reopen in GHL</button>}
+        </div>
+      )}
+      {!engagement && !closedStatus && stages?.length > 0 && onMove && (
         <label className="row small" style={{ gap: 8, margin: "12px 0 0" }}>
           <span className="muted">Move to</span>
           <select value={lead.stage_id ?? ""} onChange={(ev) => ev.target.value && ev.target.value !== lead.stage_id && onMove(ev.target.value)} style={{ flex: 1, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", font: "inherit" }}>
